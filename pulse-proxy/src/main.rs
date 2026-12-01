@@ -11,7 +11,7 @@ use clap::Parser;
 use log::info;
 use pulse_common::bind_resolver::RealBindResolver;
 use pulse_common::global_initialize;
-use pulse_common::k8s::pods_info::PodsInfoSingleton;
+use pulse_common::k8s::pods_info::{self, PodsInfoSingleton};
 use pulse_common::singleton::SingletonManager;
 use pulse_protobuf::protos::pulse::config::bootstrap::v1::bootstrap::Config;
 use pulse_proxy::{ServerHooks, run_server};
@@ -97,6 +97,9 @@ fn main() -> anyhow::Result<()> {
         select! {
           _ = sigint.recv() => info!("received sigint"),
           _ = sigterm.recv() => info!("received sigterm"),
+          () = pods_info::restart_requested() => {
+            info!("pod watcher out of sync, shutting down so the container restarts");
+          },
         }
       },
       Duration::from_secs(opts.shutdown_delay.into()),
