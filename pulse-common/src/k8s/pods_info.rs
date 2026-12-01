@@ -474,6 +474,7 @@ pub async fn watch_pods(
         &field_selector,
         effective_pod_phases(&config),
         update_tx.subscribe(),
+        consistency_check_restart_enabled(),
         collector,
       ),
     )
@@ -490,8 +491,9 @@ pub async fn watch_pods(
 
   if let Some((interval, consistency_check)) = consistency_check {
     log::info!(
-      "starting pod consistency check every {}s",
-      interval.as_secs()
+      "starting pod consistency check every {}s (restart on drift: {})",
+      interval.as_secs(),
+      consistency_check.restart_on_drift
     );
     tokio::spawn(consistency_check.run(interval, shutdown));
   }
@@ -505,6 +507,55 @@ pub async fn watch_pods(
 const CONSISTENCY_CHECK_INTERVAL_ENV: &str = "PULSE_K8S_POD_CONSISTENCY_CHECK_INTERVAL_SECS";
 
 const CONSISTENCY_CHECK_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Environment variable that lets the consistency check restart pulse when the watcher stays out
+/// of sync. Only "true" enables it. Anything else, including unset, leaves the check report-only.
+const CONSISTENCY_CHECK_RESTART_ENV: &str = "PULSE_K8S_POD_CONSISTENCY_CHECK_RESTART";
+
+/// Number of consecutive checks that must report persistently out-of-sync pods before a restart
+/// is requested. Reporting already needs a mismatch on two checks in a row, so this means the
+/// watcher disagreed with the API on three checks in a row (10-15 minutes at a 300s interval).
+const RESTART_AFTER_DRIFTED_CHECKS: u32 = 2;
+
+/// How long a requested restart may spend shutting down cleanly before the process exits anyway.
+/// This matches the default Kubernetes termination grace period.
+const RESTART_SHUTDOWN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+static RESTART_REQUESTED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Completes when the pod consistency check asks for pulse to be restarted. The binary should
+/// treat this like SIGTERM: shut down cleanly and exit, so Kubernetes restarts the container.
+pub async fn restart_requested() {
+  RESTART_REQUESTED.notified().await;
+}
+
+fn request_restart() {
+  RESTART_REQUESTED.notify_one();
+  // Whatever stalled the watcher may also block a clean shutdown, so exit regardless once the
+  // deadline passes. This uses a plain thread so it still fires if the async runtime is stuck.
+  std::thread::spawn(|| {
+    std::thread::sleep(RESTART_SHUTDOWN_DEADLINE);
+    log::error!(
+      "clean shutdown did not finish within {RESTART_SHUTDOWN_DEADLINE:?} of a restart request, \
+       exiting"
+    );
+    std::process::exit(1);
+  });
+}
+
+fn consistency_check_restart_enabled() -> bool {
+  std::env::var(CONSISTENCY_CHECK_RESTART_ENV).is_ok_and(|value| value == "true")
+}
+
+/// Returns the number of consecutive checks that found persistently out-of-sync pods, counting
+/// the current one.
+const fn next_drifted_checks(drifted_checks: u32, persistently_out_of_sync: usize) -> u32 {
+  if persistently_out_of_sync == 0 {
+    0
+  } else {
+    drifted_checks.saturating_add(1)
+  }
+}
 
 fn consistency_check_interval() -> Option<std::time::Duration> {
   let secs: u64 = std::env::var(CONSISTENCY_CHECK_INTERVAL_ENV)
@@ -573,13 +624,16 @@ fn persistently_out_of_sync(current: &HashSet<String>, previous: &HashSet<String
 
 // Periodically lists the pods on this node and compares them with the watcher state. A watch that
 // has stopped delivering events leaves deleted pods in the map (so new pods that reuse their IPs
-// get the wrong metadata) and misses new pods (so their metrics are dropped). This only reports
-// the drift; it does not change the watcher state.
+// get the wrong metadata) and misses new pods (so their metrics are dropped). It never changes the
+// watcher state. If restart_on_drift is set and the drift persists, it asks pulse to restart, which
+// rebuilds the watcher from a fresh list.
 struct PodsConsistencyCheck {
   pod_api: Api<Pod>,
   list_params: ListParams,
   pod_phases: Vec<Chars>,
   pods_info_rx: watch::Receiver<PodsInfo>,
+  restart_on_drift: bool,
+  drifted_checks: u32,
   previously_out_of_sync: HashSet<String>,
   out_of_sync: IntGauge,
   checks: IntCounter,
@@ -592,6 +646,7 @@ impl PodsConsistencyCheck {
     field_selector: &str,
     pod_phases: Vec<Chars>,
     pods_info_rx: watch::Receiver<PodsInfo>,
+    restart_on_drift: bool,
     collector: &Collector,
   ) -> Self {
     // The pod watcher is handed the root collector, but only stats under the meta prefix are
@@ -605,6 +660,8 @@ impl PodsConsistencyCheck {
       list_params: ListParams::default().fields(field_selector),
       pod_phases,
       pods_info_rx,
+      restart_on_drift,
+      drifted_checks: 0,
       previously_out_of_sync: HashSet::new(),
       out_of_sync: scope.gauge("out_of_sync_pods"),
       checks: scope.counter("consistency_checks"),
@@ -622,12 +679,19 @@ impl PodsConsistencyCheck {
     loop {
       tokio::select! {
         () = shutdown.cancelled() => break,
-        _ = ticker.tick() => self.check().await,
+        _ = ticker.tick() => {
+          if self.check().await {
+            request_restart();
+            // The process is shutting down, so there is nothing left to check.
+            break;
+          }
+        },
       }
     }
   }
 
-  async fn check(&mut self) {
+  /// Runs one check. Returns true if pulse should be restarted.
+  async fn check(&mut self) -> bool {
     // Bound the list so a wedged API server connection can't hold up shutdown, which waits for
     // this task.
     let pods = match tokio::time::timeout(
@@ -636,16 +700,18 @@ impl PodsConsistencyCheck {
     )
     .await
     {
+      // A failed list leaves drifted_checks unchanged, so API server trouble can never move the
+      // check toward a restart.
       Ok(Ok(pods)) => pods,
       Ok(Err(e)) => {
         log::warn!("pod consistency check failed to list pods: {e}");
         self.check_failures.inc();
-        return;
+        return false;
       },
       Err(_elapsed) => {
         log::warn!("pod consistency check timed out listing pods");
         self.check_failures.inc();
-        return;
+        return false;
       },
     };
     self.checks.inc();
@@ -673,6 +739,16 @@ impl PodsConsistencyCheck {
     }
 
     self.previously_out_of_sync = out_of_sync;
+    self.drifted_checks = next_drifted_checks(self.drifted_checks, persistent.len());
+    if !self.restart_on_drift || self.drifted_checks < RESTART_AFTER_DRIFTED_CHECKS {
+      return false;
+    }
+
+    log::error!(
+      "pod watcher out of sync with the Kubernetes API on {} consecutive checks, restarting",
+      self.drifted_checks + 1
+    );
+    true
   }
 }
 

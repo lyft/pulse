@@ -545,3 +545,23 @@ fn persistently_out_of_sync() {
     super::persistently_out_of_sync(&set(&[]), &set(&["a", "b"]))
   );
 }
+
+#[test]
+fn restart_after_drifted_checks() {
+  // Simulates the restart decision in PodsConsistencyCheck::check(): the persistently
+  // out-of-sync count from each successful check, in order.
+  let restart_at = |persistent_counts: &[usize]| {
+    let mut drifted_checks = 0;
+    persistent_counts.iter().position(|count| {
+      drifted_checks = super::next_drifted_checks(drifted_checks, *count);
+      drifted_checks >= super::RESTART_AFTER_DRIFTED_CHECKS
+    })
+  };
+
+  // Drift reported on two checks in a row restarts on the second.
+  assert_eq!(Some(1), restart_at(&[3, 1]));
+  // Drift that clears in between never restarts.
+  assert_eq!(None, restart_at(&[3, 0, 3, 0, 3]));
+  // A single report never restarts.
+  assert_eq!(None, restart_at(&[0, 0, 5, 0]));
+}
